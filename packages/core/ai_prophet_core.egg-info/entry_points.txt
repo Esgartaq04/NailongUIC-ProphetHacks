@@ -1,0 +1,3 @@
+[console_scripts]
+prophet-dashboard = ai_prophet_core.dashboard:main
+prophet-mcp = ai_prophet_core.mcp_server:main

@@ -1,0 +1,7 @@
+{
+  "tick_id": "2026-05-16T23:00:00+00:00",
+  "participant_idx": 0,
+  "trace_file": "tick=2026-05-16T2300000000.jsonl.gz",
+  "event_count": 1,
+  "completed_at": "2026-05-16T22:45:55.614301+00:00"
+}
