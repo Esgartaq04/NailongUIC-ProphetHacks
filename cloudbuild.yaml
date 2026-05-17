@@ -64,6 +64,9 @@ steps:
     waitFor: [build]
 
   # ── 5. Copy the latest deploy script to the VM ───────────────────────────
+  # SCP into the OS-Login user's home (not /opt/nailong, which is root-owned),
+  # then the next step sudo-moves it into place.  /opt/nailong is created at
+  # VM startup but only writable by root.
   - id: upload-deploy-script
     name: gcr.io/google.com/cloudsdktool/cloud-sdk
     entrypoint: gcloud
@@ -71,7 +74,7 @@ steps:
       - compute
       - scp
       - deploy/vm-deploy.sh
-      - ${_VM_NAME}:/opt/nailong/vm-deploy.sh
+      - ${_VM_NAME}:vm-deploy.sh
       - --zone=${_ZONE}
       - --tunnel-through-iap
     waitFor: [push]
@@ -88,13 +91,22 @@ steps:
       - --tunnel-through-iap
       - --command
       - >-
-        chmod +x /opt/nailong/vm-deploy.sh &&
-        /opt/nailong/vm-deploy.sh
+        sudo install -d -m 0755 /opt/nailong &&
+        sudo install -m 0755 -o root -g root vm-deploy.sh /opt/nailong/vm-deploy.sh &&
+        sudo /opt/nailong/vm-deploy.sh
         ${_REGION}-docker.pkg.dev/$PROJECT_ID/nailong/agent:$COMMIT_SHA
     waitFor: [upload-deploy-script]
 
 images:
   - ${_REGION}-docker.pkg.dev/$PROJECT_ID/nailong/agent
+
+# NOTE: As of Jun-2024, Cloud Build runs builds as the Compute Engine default
+# service account (<project-number>-compute@developer.gserviceaccount.com)
+# rather than the legacy <project-number>@cloudbuild.gserviceaccount.com.
+# Pinning `serviceAccount:` here is rejected unless it's a user-managed SA,
+# so `create-vm.sh` grants the compute-default SA the same roles the legacy
+# SA used to get (osAdminLogin, IAP tunnel, Artifact Registry writer, logging
+# writer, serviceAccountUser on nailong-sa, storage object viewer).
 
 options:
   logging: CLOUD_LOGGING_ONLY

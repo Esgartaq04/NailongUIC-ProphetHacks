@@ -85,46 +85,39 @@ gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
   --quiet
 
 # ── 4. Cloud Build service account IAM ────────────────────────────────────────
-# Cloud Build needs to: SSH to the VM (osAdminLogin + IAP) and push images
+# As of Jun-2024 Cloud Build defaults to the Compute Engine default SA, not
+# the legacy `<project-number>@cloudbuild.gserviceaccount.com`.  We grant the
+# same role set to BOTH SAs so this script works regardless of which one any
+# given trigger / one-off submit ends up using.
 PROJECT_NUMBER=$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')
-CB_SA="serviceAccount:${PROJECT_NUMBER}@cloudbuild.gserviceaccount.com"
+LEGACY_CB_SA="serviceAccount:${PROJECT_NUMBER}@cloudbuild.gserviceaccount.com"
+COMPUTE_CB_SA="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
 
-echo "==> Granting Cloud Build SA SSH + Artifact Registry access..."
-gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
-  --member="${CB_SA}" \
-  --role="roles/compute.osAdminLogin" \
-  --quiet
+grant_cb_roles () {
+  local member="$1"
+  echo "==> Granting build roles to ${member}..."
+  for role in \
+      roles/compute.osAdminLogin \
+      roles/iap.tunnelResourceAccessor \
+      roles/artifactregistry.writer \
+      roles/compute.viewer \
+      roles/logging.logWriter \
+      roles/storage.objectViewer; do
+    gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+      --member="${member}" \
+      --role="${role}" \
+      --quiet >/dev/null
+  done
 
-gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
-  --member="${CB_SA}" \
-  --role="roles/iap.tunnelResourceAccessor" \
-  --quiet
+  # Required to SSH into a VM that runs as nailong-sa (the `actAs` permission).
+  gcloud iam service-accounts add-iam-policy-binding "${SA_EMAIL}" \
+    --member="${member}" \
+    --role="roles/iam.serviceAccountUser" \
+    --quiet >/dev/null
+}
 
-gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
-  --member="${CB_SA}" \
-  --role="roles/artifactregistry.writer" \
-  --quiet
-
-gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
-  --member="${CB_SA}" \
-  --role="roles/compute.viewer" \
-  --quiet
-
-# Cloud Build needs serviceAccountUser on the VM's SA before it can SSH into a
-# VM that runs as that SA.  Without this, `gcloud compute ssh/scp` fails with
-# "User does not have permission" on the upload-deploy-script + deploy steps.
-echo "==> Granting Cloud Build SA serviceAccountUser on ${SA_EMAIL}..."
-gcloud iam service-accounts add-iam-policy-binding "${SA_EMAIL}" \
-  --member="${CB_SA}" \
-  --role="roles/iam.serviceAccountUser" \
-  --quiet
-
-# CLOUD_LOGGING_ONLY in cloudbuild.yaml requires explicit logWriter on the CB SA
-# in projects created after April-2024 (no default GCS bucket → no fallback).
-gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
-  --member="${CB_SA}" \
-  --role="roles/logging.logWriter" \
-  --quiet
+grant_cb_roles "${LEGACY_CB_SA}"
+grant_cb_roles "${COMPUTE_CB_SA}"
 
 # ── 5. Create the Secret for the .env file ────────────────────────────────────
 echo ""
@@ -181,6 +174,11 @@ echo "Startup complete."
 STARTUP
 )
 
+# enable-oslogin=TRUE is REQUIRED.  Without it, `gcloud compute ssh/scp`
+# falls back to writing SSH keys to instance metadata, which needs
+# `compute.instances.setMetadata` — a permission Cloud Build's build SA
+# (rightly) doesn't have.  OS Login lets it auth via the IAM role
+# roles/compute.osAdminLogin that create-vm.sh already grants.
 gcloud compute instances create "${VM_NAME}" \
   --zone="${ZONE}" \
   --machine-type="${MACHINE_TYPE}" \
@@ -191,9 +189,15 @@ gcloud compute instances create "${VM_NAME}" \
   --service-account="${SA_EMAIL}" \
   --scopes=cloud-platform \
   --tags=nailong-agent \
-  --metadata="startup-script=${STARTUP_SCRIPT}" \
+  --metadata="enable-oslogin=TRUE,startup-script=${STARTUP_SCRIPT}" \
   --no-address \
   --quiet 2>/dev/null || echo "    (VM already exists, skipping)"
+
+# If the VM already existed without enable-oslogin, set it now (idempotent).
+gcloud compute instances add-metadata "${VM_NAME}" \
+  --zone="${ZONE}" \
+  --metadata=enable-oslogin=TRUE \
+  --quiet >/dev/null 2>&1 || true
 
 # Enable IAP for the VM (allows Cloud Build to SSH without a public IP)
 gcloud compute firewall-rules create allow-iap-ssh \
