@@ -229,7 +229,9 @@ class GeminiClient(LLMClient):
                 if finish_reason == "MALFORMED_FUNCTION_CALL":
                     finish_msg = candidate.get("finishMessage", "")
                     logger.warning(f"Gemini MALFORMED_FUNCTION_CALL, attempting to parse: {finish_msg[:200]}")
-                    salvaged = _try_salvage_malformed_review(finish_msg)
+                    salvaged = _try_salvage_malformed_forecast(finish_msg)
+                    if salvaged is None:
+                        salvaged = _try_salvage_malformed_review(finish_msg)
                     if salvaged is not None:
                         usage = data.get("usageMetadata", {})
                         return LLMResponse(
@@ -358,6 +360,39 @@ class GeminiClient(LLMClient):
                 close()
         except Exception:
             pass
+
+
+def _try_salvage_malformed_forecast(finish_msg: str) -> dict | None:
+    """Extract forecast data from malformed function call output.
+
+    Handles Python-style wrapping like: ``print(default_api.submit_forecast(p_yes=0.55, rationale="..."))``
+
+    Returns dict with p_yes and rationale if found, None otherwise.
+    """
+    if "submit_forecast" not in finish_msg:
+        return None
+
+    try:
+        p_yes_match = re.search(r'p_yes\s*=\s*([\d.]+)', finish_msg)
+        if not p_yes_match:
+            return None
+
+        p_yes = float(p_yes_match.group(1))
+
+        rationale_match = re.search(r'rationale\s*=\s*["\']([^"\']*)["\']', finish_msg)
+        rationale = rationale_match.group(1) if rationale_match else ""
+
+        # If rationale is truncated or incomplete, try to extract more
+        if not rationale:
+            rationale_match = re.search(r'rationale\s*=\s*"([^"]*(?:\\"[^"]*)*)"', finish_msg)
+            if rationale_match:
+                rationale = rationale_match.group(1)
+
+        return {"p_yes": p_yes, "rationale": rationale}
+
+    except (ValueError, AttributeError) as e:
+        logger.warning(f"Failed to salvage forecast from malformed output: {e}")
+        return None
 
 
 def _strip_trailing_commas(s: str) -> str:
