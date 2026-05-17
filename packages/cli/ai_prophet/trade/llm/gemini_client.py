@@ -360,12 +360,73 @@ class GeminiClient(LLMClient):
             pass
 
 
-def _try_salvage_malformed_review(finish_msg: str) -> dict | None:
-    """Try to extract a review array from Gemini's malformed function call output.
+def _strip_trailing_commas(s: str) -> str:
+    """Strip trailing commas before } or ] — Gemini emits Python-style dicts."""
+    return re.sub(r',\s*([}\]])', r'\1', s)
 
-    Gemini sometimes emits Python-style kwargs (``submit_review(review=[...])``).
-    We bracket-match the JSON array and return ``{"review": [...]}`` if it parses.
-    Returns None on failure.
+
+def _extract_complete_json_objects(s: str) -> list[dict]:
+    """Extract every top-level complete JSON object from a (possibly truncated) string.
+
+    Walks the string tracking brace depth and string/escape state so that
+    partial trailing objects (cut off by Gemini's output limit) are ignored
+    rather than causing a JSONDecodeError on the whole array.
+    """
+    objects: list[dict] = []
+    i = 0
+    while i < len(s):
+        if s[i] != '{':
+            i += 1
+            continue
+        depth = 0
+        in_str = False
+        escaped = False
+        closed_at = -1
+        j = i
+        while j < len(s):
+            c = s[j]
+            if escaped:
+                escaped = False
+            elif c == '\\' and in_str:
+                escaped = True
+            elif c == '"':
+                in_str = not in_str
+            elif not in_str:
+                if c == '{':
+                    depth += 1
+                elif c == '}':
+                    depth -= 1
+                    if depth == 0:
+                        closed_at = j
+                        break
+            j += 1
+        if closed_at == -1:
+            break  # No complete object remains; stop.
+        try:
+            obj = json.loads(_strip_trailing_commas(s[i:closed_at + 1]))
+            if isinstance(obj, dict):
+                objects.append(obj)
+        except json.JSONDecodeError:
+            pass
+        i = closed_at + 1
+    return objects
+
+
+def _try_salvage_malformed_review(finish_msg: str) -> dict | None:
+    """Extract a review list from Gemini's malformed function call output.
+
+    Handles three failure modes that occur in practice:
+    1. Python-style wrapping: ``print(default_api.submit_review(review=[...]))``
+    2. Truncated output: Gemini hits an output limit mid-array
+    3. Python-style trailing commas in dicts: ``{"key": "val",}`` fails json.loads
+
+    Strategy:
+    - Find the ``review=[`` anchor.
+    - Try to parse the full array first (fast path, works when not truncated).
+    - Fall back to object-by-object extraction (strips trailing commas).
+    - Last resort: regex-extract market_id + queries pairs from the raw message.
+
+    Returns None only if no market data can be recovered at all.
     """
     if "review=" not in finish_msg:
         return None
@@ -376,6 +437,8 @@ def _try_salvage_malformed_review(finish_msg: str) -> dict | None:
             return None
 
         json_str = match.group(1)
+
+        # Fast path: try to bracket-match and parse the full array.
         depth, end = 0, 0
         for i, ch in enumerate(json_str):
             if ch == '[':
@@ -386,11 +449,48 @@ def _try_salvage_malformed_review(finish_msg: str) -> dict | None:
                     end = i + 1
                     break
 
-        if end == 0:
+        if end > 0:
+            try:
+                return {"review": json.loads(_strip_trailing_commas(json_str[:end]))}
+            except json.JSONDecodeError:
+                pass  # fall through to object-by-object
+
+        # Slow path: output was truncated — extract whatever complete objects exist.
+        # _extract_complete_json_objects strips trailing commas before parsing.
+        objects = _extract_complete_json_objects(json_str)
+        if objects:
+            logger.info(
+                "Salvaged %d complete review object(s) from truncated Gemini output",
+                len(objects),
+            )
+            return {"review": objects}
+
+        # Last resort: regex-extract market_ids and their queries from the raw
+        # finishMessage. This recovers partially-written entries that were cut off
+        # before their closing brace, so the object-by-object path found nothing.
+        market_ids = re.findall(r'"market_id":\s*"([^"]+)"', finish_msg)
+        if not market_ids:
             return None
 
-        review_data = json.loads(json_str[:end])
-        return {"review": review_data}
+        queries_per_market: list[list[str]] = []
+        for q_match in re.finditer(r'"queries":\s*\[([^\]]*)\]', finish_msg):
+            qs = re.findall(r'"([^"]+)"', q_match.group(1))
+            queries_per_market.append(qs)
+
+        logger.info(
+            "Salvage fallback: reconstructing %d minimal review entries from market_id regex",
+            len(market_ids),
+        )
+        return {"review": [
+            {
+                "market_id": mid,
+                "priority": idx + 1,
+                "queries": queries_per_market[idx] if idx < len(queries_per_market) else [mid],
+                "rationale": "salvaged from truncated output",
+            }
+            for idx, mid in enumerate(market_ids)
+        ]}
+
     except (json.JSONDecodeError, AttributeError) as e:
         logger.warning(f"Failed to parse malformed function call: {e}")
         return None
